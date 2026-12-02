@@ -44,6 +44,7 @@ async function setup(n = 3) {
   const host = await mk();
   await host.act({ t: 'create' }, (m) => m.t === 'joined');
   const code = host.joined.code;
+  await host.ok({ t: 'configure', settings: { hostPlays: false } });
   const players = [];
   for (let i = 0; i < n; i++) {
     const p = await mk();
@@ -129,7 +130,7 @@ test('locks are immutable, private, and scored once at the clue they were made',
   assert.ok(!JSON.stringify(host.state).includes('"choice"'));
   // Host cannot lock
   const he = await host.act({ t: 'lock', choice: 0 }, (m) => m.t === 'error');
-  assert.equal(he.code, 'forbidden');
+  assert.equal(he.code, 'forbidden'); // spectating host cannot answer
   await host.ok({ t: 'reveal' }); await settle();
   const rv = host.state.round.reveal;
   assert.equal(rv.correct, good);
@@ -203,13 +204,56 @@ test('unlocked player scores zero; choices stay shuffled once per round', async 
   assert.deepEqual(host.state.players.map((p) => p.score), [0, 0]);
 });
 
-test('hard mode hides category until reveal', async () => {
-  const { host } = await setup(1);
+test('hard mode withholds answer choices until clue 3 and rejects early locks', async () => {
+  const { host, players } = await setup(1);
   await host.ok({ t: 'configure', settings: { rounds: 5, categories: ['obgyn', 'surg'], hard: true } });
   await host.ok({ t: 'start' }); await settle();
-  assert.equal(host.state.round.category, null);
+  const p = players[0];
+  assert.equal(p.state.round.choices.length, 0);
+  assert.equal(p.state.round.choicesHidden, true);
+  assert.equal(host.state.round.choices.length, 0);
+  let e = await p.act({ t: 'lock', choice: 0 }, (m) => m.t === 'error');
+  assert.equal(e.code, 'choices_hidden');
+  await host.ok({ t: 'nextClue' }); await settle();
+  assert.equal(p.state.round.choices.length, 0);
+  e = await p.act({ t: 'lock', choice: 0, seenClue: 2 }, (m) => m.t === 'error');
+  assert.equal(e.code, 'choices_hidden');
+  await host.ok({ t: 'nextClue' }); await settle();
+  assert.equal(p.state.round.choices.length, 5);
+  const good = keyPos(p.state);
+  const l = await p.act({ t: 'lock', choice: good }, (m) => m.t === 'locked');
+  assert.equal(l.clue, 3);
   await host.ok({ t: 'reveal' }); await settle();
-  assert.ok(host.state.round.category);
+  assert.equal(p.state.players[0].score, 2);
+});
+
+test('host can play as a player (host + 3 players) with private lock and own score', async () => {
+  const host = await mk();
+  await host.act({ t: 'create' }, (m) => m.t === 'joined');
+  const code = host.joined.code;
+  await host.ok({ t: 'configure', settings: { hostPlays: true, hostName: 'Prof', rounds: 5, categories: ['fm'] } });
+  const ps = [];
+  for (const n of ['A', 'B', 'C']) { const p = await mk(); await p.act({ t: 'join', code, name: n }, (m) => m.t === 'joined'); ps.push(p); }
+  await settle();
+  assert.equal(host.state.players.length, 4);
+  assert.ok(host.state.you);
+  const e = await host.act({ t: 'kick', id: host.state.you }, (m) => m.t === 'error');
+  assert.equal(e.code, 'bad_player');
+  await host.ok({ t: 'start' }); await settle();
+  const good = keyPos(host.state);
+  await host.act({ t: 'lock', choice: good }, (m) => m.t === 'locked');
+  const e2 = await host.act({ t: 'lock', choice: 0 }, (m) => m.t === 'error');
+  assert.equal(e2.code, 'already_locked');
+  await settle();
+  assert.equal(ps[0].state.round.myLock, null);
+  assert.equal(host.state.round.myLock, good);
+  assert.equal(ps[0].state.players.find((p) => p.name === 'Prof').locked, true);
+  await host.ok({ t: 'reveal' }); await settle();
+  assert.equal(host.state.players.find((p) => p.name === 'Prof').score, 4);
+  // a joining player cannot impersonate the host seat by name
+  const imp = await mk();
+  const e3 = await imp.act({ t: 'join', code, name: 'Prof' }, (m) => m.t === 'error');
+  assert.ok(['name_taken', 'in_progress'].includes(e3.code));
 });
 
 test('disconnect and rejoin preserves seat, score and private lock', async () => {

@@ -37,7 +37,9 @@ export class Room {
     this.hostConnected = false;
     this.players = new Map(); // id -> player
     this.phase = 'lobby'; // lobby | round | reveal | final
-    this.settings = { rounds: 10, categories: CATEGORIES.map((c) => c.id), hard: false };
+    this.settings = { rounds: 10, categories: CATEGORIES.map((c) => c.id), hard: false, hostPlays: true, hostName: 'Host' };
+    this.hostPlayerId = null;
+    this.syncHostPlayer();
     this.queue = [];
     this.roundNo = 0;
     this.round = null;
@@ -55,7 +57,7 @@ export class Room {
     if (!name) throw new GameError('bad_name', 'Enter a name (1-16 characters).');
     const existing = [...this.players.values()].find((p) => p.name.toLowerCase() === name.toLowerCase());
     if (existing) {
-      if (!existing.connected) { this.touch(); return existing; } // reclaim a dropped seat by name
+      if (!existing.connected && !existing.isHost) { this.touch(); return existing; } // reclaim a dropped seat by name
       throw new GameError('name_taken', 'That name is already in this room.');
     }
     if (this.phase !== 'lobby') throw new GameError('in_progress', 'This game already started. Only existing players can rejoin.');
@@ -76,6 +78,7 @@ export class Room {
 
   removePlayer(id) {
     if (this.phase !== 'lobby') throw new GameError('bad_phase', 'Players can only be removed in the lobby.');
+    if (this.players.get(id)?.isHost) throw new GameError('bad_player', 'Turn off "Host plays" to remove the host seat.');
     if (!this.players.delete(id)) throw new GameError('no_player', 'No such player.');
     this.touch();
   }
@@ -89,8 +92,28 @@ export class Room {
     const pool = QUESTIONS.filter((q) => cats.includes(q.category)).length;
     let rounds = Number.isInteger(s.rounds) ? s.rounds : this.settings.rounds;
     rounds = Math.max(1, Math.min(rounds, pool));
-    this.settings = { rounds, categories: cats, hard: !!s.hard };
+    const hostName = cleanName(s.hostName ?? this.settings.hostName) || 'Host';
+    const hostPlays = s.hostPlays === undefined ? this.settings.hostPlays : !!s.hostPlays;
+    if (hostPlays && [...this.players.values()].some((p) => !p.isHost && p.name.toLowerCase() === hostName.toLowerCase()))
+      throw new GameError('name_taken', 'A player already uses that name.');
+    this.settings = { rounds, categories: cats, hard: !!s.hard, hostPlays, hostName };
+    this.syncHostPlayer();
     this.touch();
+  }
+
+  // The host may also take a seat as a player (id derived server-side; never trusted from clients).
+  syncHostPlayer() {
+    const { hostPlays, hostName } = this.settings;
+    if (hostPlays) {
+      if (!this.hostPlayerId) {
+        if (this.players.size >= MAX_PLAYERS) { this.settings.hostPlays = false; return; }
+        this.hostPlayerId = 'host-' + rid(4);
+        this.players.set(this.hostPlayerId, { id: this.hostPlayerId, token: rid(), name: hostName, score: 0, connected: false, isHost: true, joinedAt: 0 });
+      } else this.players.get(this.hostPlayerId).name = hostName;
+    } else if (this.hostPlayerId) {
+      this.players.delete(this.hostPlayerId);
+      this.hostPlayerId = null;
+    }
   }
 
   start() {
@@ -183,11 +206,12 @@ export class Room {
     this.requirePhase('round');
     const r = this.round;
     if (!this.players.has(playerId)) throw new GameError('no_player', 'Unknown player.');
+    if (this.settings.hard && r.clue < 3) throw new GameError('choices_hidden', 'Hard mode: answer choices unlock at clue 3.');
     if (!Number.isInteger(choice) || choice < 0 || choice > 4) throw new GameError('bad_choice', 'Invalid answer choice.');
     if (r.locks.has(playerId)) throw new GameError('already_locked', 'Your answer is already locked and cannot be changed.');
     let clue = r.clue;
     // Fairness: if the host released a new clue moments ago, honor the clue the player was actually looking at.
-    if (Number.isInteger(seenClue) && seenClue === r.clue - 1 && this.now() - r.clueAt <= CLUE_GRACE_MS) clue = seenClue;
+    if (Number.isInteger(seenClue) && seenClue === r.clue - 1 && !(this.settings.hard && seenClue < 3) && this.now() - r.clueAt <= CLUE_GRACE_MS) clue = seenClue;
     r.locks.set(playerId, { choice, clue, at: this.now() });
     this.touch();
     return { clue };
@@ -204,16 +228,17 @@ export class Room {
     const rankOf = new Map();
     ranked.forEach((p, i) => rankOf.set(p.id, i > 0 && ranked[i - 1].score === p.score ? rankOf.get(ranked[i - 1].id) : i + 1));
     const r = this.round;
+    const me = viewer.role === 'host' ? this.hostPlayerId : viewer.id;
     const inRound = this.phase === 'round';
     const players = ranked.map((p) => ({
-      id: p.id, name: p.name, score: p.score, connected: p.connected, rank: rankOf.get(p.id),
+      id: p.id, name: p.name, score: p.score, connected: p.isHost ? this.hostConnected : p.connected, isHost: !!p.isHost, rank: rankOf.get(p.id),
       locked: r && (inRound || this.phase === 'reveal') ? r.locks.has(p.id) : false,
     }));
     const v = {
       code: this.code,
       phase: this.phase,
       role: viewer.role,
-      you: viewer.id || null,
+      you: viewer.role === 'host' ? this.hostPlayerId : viewer.id || null,
       hostConnected: this.hostConnected,
       settings: this.settings,
       players,
@@ -228,11 +253,13 @@ export class Room {
       v.round = {
         no: this.roundNo,
         ask: r.q.ask,
-        category: this.settings.hard && !revealed ? null : r.q.categoryName,
+        category: r.q.categoryName,
         clue: r.clue,
         clues: r.q.clues.slice(0, r.clue),
-        choices: r.order.map((i) => r.q.choices[i]),
-        myLock: viewer.role === 'player' && r.locks.has(viewer.id) ? r.locks.get(viewer.id).choice : null,
+        // Hard mode: answer choices stay on the server until clue 3.
+        choicesHidden: this.settings.hard && !revealed && r.clue < 3,
+        choices: this.settings.hard && !revealed && r.clue < 3 ? [] : r.order.map((i) => r.q.choices[i]),
+        myLock: me && r.locks.has(me) ? r.locks.get(me).choice : null,
         lockedCount: r.locks.size,
       };
       if (revealed) {

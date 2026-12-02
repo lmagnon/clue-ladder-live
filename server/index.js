@@ -44,7 +44,7 @@ export function createApp({ port = 8080, host = '0.0.0.0', now = () => Date.now(
     const ext = path.extname(file);
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': ext === '.svg' ? 'public, max-age=86400' : 'no-cache',
     });
     fs.createReadStream(file).pipe(res);
   }
@@ -145,8 +145,9 @@ export function createApp({ port = 8080, host = '0.0.0.0', now = () => Date.now(
       case 'end': needHost(); room.endGame(); break;
       case 'again': needHost(); room.playAgain(); break;
       case 'lock': {
-        if (host) throw new GameError('forbidden', 'The host does not answer questions.');
-        const { clue } = room.lock(ctx.viewer.id, msg.choice, msg.seenClue);
+        const pid = host ? room.hostPlayerId : ctx.viewer.id;
+        if (!pid) throw new GameError('forbidden', 'The host is spectating. Enable "Host plays" in the lobby to answer.');
+        const { clue } = room.lock(pid, msg.choice, msg.seenClue);
         send(ws, { t: 'locked', choice: msg.choice, clue });
         break;
       }

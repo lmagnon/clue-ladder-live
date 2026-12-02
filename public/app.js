@@ -74,10 +74,10 @@ function playersList(showLock) {
   return `<div class="players">${state.players.map((p) => `
    <div class="player ${p.id === state.you ? 'me' : ''}"><span class="rank r${p.rank}">${p.rank}</span>
     <span class="dot ${p.connected ? '' : 'off'}" title="${p.connected ? 'online' : 'disconnected'}"></span>
-    <span class="nm">${esc(p.name)}${p.id === state.you ? ' (you)' : ''}</span>
+    <span class="nm">${esc(p.name)}${p.isHost ? ' <span class="pill">Host</span>' : ''}${p.id === state.you ? ' (you)' : ''}</span>
     ${showLock ? `<span class="pill ${p.locked ? 'on' : ''}">${p.locked ? 'Locked in' : 'Thinking…'}</span>` : ''}
     <span class="score">${p.score}</span>
-    ${state.phase === 'lobby' && state.role === 'host' ? `<button class="ghost sm" data-kick="${p.id}">Remove</button>` : ''}
+    ${state.phase === 'lobby' && state.role === 'host' && !p.isHost ? `<button class="ghost sm" data-kick="${p.id}">Remove</button>` : ''}
    </div>`).join('') || '<div class="muted">No players yet.</div>'}</div>`;
 }
 
@@ -94,7 +94,9 @@ function lobby() {
     <div><label>Shelf categories (13 questions each)</label><div class="chips">${CATS.map(([id, n]) => `<button class="chip ${s.categories.includes(id) ? 'on' : ''}" data-cat="${id}" aria-pressed="${s.categories.includes(id)}">${n}</button>`).join('')}</div></div>
     <div><label>Rounds</label><div class="chips">${roundOpts.map((n) => `<button class="chip ${s.rounds === n ? 'on' : ''}" data-rounds="${n}">${n}</button>`).join('')}</div></div>
     <div><label>Difficulty</label><div class="chips"><button class="chip ${!s.hard ? 'on' : ''}" data-hard="0">Standard</button><button class="chip ${s.hard ? 'on' : ''}" data-hard="1">Hard mode</button></div>
-     <div class="muted small" style="margin-top:6px">Hard mode hides the shelf category until the answer is revealed, so you can't narrow it by specialty.</div></div>
+     <div class="muted small" style="margin-top:6px">Hard mode hides the five answer choices until clue 3, so you must reason from the clues alone. Early locking is not possible; the best score is +2 at clue 3.</div></div>
+    <div><label>Host role</label><div class="chips"><button class="chip ${s.hostPlays ? 'on' : ''}" data-hostplays="1">Host plays too</button><button class="chip ${!s.hostPlays ? 'on' : ''}" data-hostplays="0">Host spectates</button></div>
+     ${s.hostPlays ? `<div style="margin-top:8px;max-width:280px"><label for="hostname">Your player name</label><input id="hostname" type="text" maxlength="16" value="${esc(s.hostName)}"></div>` : '<div class="muted small" style="margin-top:6px">Spectating: you control clues and reveals but do not answer or score.</div>'}</div>
     <button id="start" class="big" ${state.players.length < 1 ? 'disabled' : ''}>Start game</button></div>`
    : `<div class="notice" style="margin-top:16px">Waiting for the host to start. ${s.rounds} rounds${s.hard ? ', hard mode' : ''}.${state.hostConnected ? '' : ' (Host is disconnected.)'}</div>`}`;
 }
@@ -109,6 +111,7 @@ function roundView(revealed) {
   const key = `${state.code}:${r.no}`;
   if (key !== lastRoundKey) { lastRoundKey = key; pending = null; }
   const locked = r.myLock !== null;
+  const canAnswer = !!state.you;
   const me = state.players.find((p) => p.id === state.you);
   const rv = r.reveal;
   const clues = revealed ? rv.allClues : r.clues;
@@ -116,8 +119,8 @@ function roundView(revealed) {
   if (revealed) for (const x of rv.results) if (x.choice !== null) (resByChoice[x.choice] ||= []).push(x);
   const nameOf = (id) => state.players.find((p) => p.id === id)?.name || '?';
 
-  const choicesHtml = r.choices.map((c, i) => {
-    let cls = '', dis = revealed || host || locked ? 'disabled' : '';
+  const choicesHtml = r.choicesHidden ? '<div class="notice warn">Hard mode: the answer choices unlock at clue 3. Think it through from the clues.</div>' : r.choices.map((c, i) => {
+    let cls = '', dis = revealed || !canAnswer || locked ? 'disabled' : '';
     if (revealed) cls = i === rv.correct ? 'right' : (resByChoice[i] ? 'wrong' : '');
     else if (locked && r.myLock === i) cls = 'mine-locked';
     else if (pending === i) cls = 'sel';
@@ -127,15 +130,17 @@ function roundView(revealed) {
 
   let action = '';
   if (!revealed) {
-    if (host) {
-      action = `<div class="lockbar row"><button class="big grow" id="nextclue" ${r.clue >= 4 ? 'disabled' : ''}>Release clue ${Math.min(4, r.clue + 1)}</button><button class="big ghost" id="reveal">Reveal answer</button></div>
-       <div class="muted small">${r.lockedCount} of ${state.players.length} players locked in. Answers stay hidden until you reveal.</div>`;
-    } else if (locked) {
-      action = `<div class="notice" style="margin-top:14px">Answer locked. It can't be changed. Waiting for the host to reveal…</div>`;
-    } else {
+    let mine = '';
+    if (canAnswer && locked) mine = `<div class="notice" style="margin-top:14px">Answer locked. It can't be changed. Waiting for the reveal…</div>`;
+    else if (canAnswer && !r.choicesHidden) {
       const c = state.scoring.correct[r.clue - 1], w = state.scoring.wrong[r.clue - 1];
-      action = `<div class="lockbar"><button class="big" id="lock" style="width:100%" ${pending === null ? 'disabled' : ''}>${pending === null ? 'Select an answer' : `Lock in ${L[pending]} at clue ${r.clue} (+${c} / ${w === 0 ? '0' : w})`}</button></div>`;
+      mine = `<div class="${host ? '' : 'lockbar'}" style="margin-top:14px"><button class="big" id="lock" style="width:100%" ${pending === null ? 'disabled' : ''}>${pending === null ? 'Select an answer' : `Lock in ${L[pending]} at clue ${r.clue} (+${c} / ${w === 0 ? '0' : w})`}</button></div>`;
     }
+    if (host) {
+      action = `${mine}<div class="lockbar row"><button class="big grow" id="nextclue" ${r.clue >= 4 ? 'disabled' : ''}>Release clue ${Math.min(4, r.clue + 1)}</button><button class="big ghost" id="reveal">Reveal answer</button></div>
+       <div class="muted small">${r.lockedCount} of ${state.players.length} players locked in. Answers stay hidden until you reveal.${canAnswer ? '' : ' You are spectating.'}</div>`;
+    } else if (locked) action = mine;
+    else action = mine;
   } else if (host) {
     action = `<div class="row" style="margin-top:14px"><button class="big grow" id="next">${state.roundNo >= state.totalRounds ? 'Finish and show leaderboard' : 'Next question'}</button></div>`;
   } else action = `<div class="muted small" style="margin-top:12px">Waiting for the host to continue…</div>`;
@@ -149,7 +154,7 @@ function roundView(revealed) {
   <p class="muted small" style="margin:12px 0 0">Unofficial, independently written educational question. ${esc(rv.questionId)}</p></div>` : '';
 
   return `<div class="grid2" style="grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)">
-   <div><div class="meta"><span>Question ${r.no} of ${state.totalRounds}</span><span>${r.category ? esc(r.category) : 'Category hidden (hard mode)'}</span></div>
+   <div><div class="meta"><span>Question ${r.no} of ${state.totalRounds}</span><span>${esc(r.category)}${state.settings.hard ? ' · Hard mode' : ''}</span></div>
    ${revealed ? '' : ladder(r.clue)}
    ${clues.map((c, i) => `<div class="clue ${!revealed && i < r.clue - 1 ? 'old' : ''}"><div class="n">Clue ${i + 1}</div>${esc(c)}</div>`).join('')}
    <div class="ask">${esc(r.ask)}</div><div class="choices">${choicesHtml}</div>${action}${res}</div>
@@ -196,6 +201,8 @@ function bind() {
     cfg({ categories: next });
   }));
   document.querySelectorAll('[data-rounds]').forEach((b) => b.addEventListener('click', () => cfg({ rounds: Number(b.dataset.rounds) })));
+  document.querySelectorAll('[data-hostplays]').forEach((b) => b.addEventListener('click', () => cfg({ hostPlays: b.dataset.hostplays === '1' })));
+  $('hostname')?.addEventListener('change', (e) => cfg({ hostName: e.target.value }));
   document.querySelectorAll('[data-hard]').forEach((b) => b.addEventListener('click', () => cfg({ hard: b.dataset.hard === '1' })));
 }
 
